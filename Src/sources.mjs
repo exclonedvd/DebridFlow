@@ -1,0 +1,36 @@
+import {parseId,describe} from './matcher.mjs';
+import {eligibleStreams,compareStreams} from './policy.mjs';
+const norm=s=>String(s||'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+const asArray=v=>Array.isArray(v)?v:v==null?[]:[v];
+const safeUrl=(s,host)=>{try{const u=new URL(s);return u.protocol==='https:'&&!u.username&&!u.password&&(!host||u.hostname===host)?u.href:null;}catch{return null;}};
+const openLicense=s=>{try{const u=new URL(s);return ['http:','https:'].includes(u.protocol)&&['creativecommons.org','www.creativecommons.org'].includes(u.hostname)&&/^\/(?:licenses\/(?:by|by-sa|by-nc|by-nc-sa|by-nd|by-nc-nd)\/\d\.\d|publicdomain\/(?:zero|mark)\/1\.0)\/?$/.test(u.pathname)?u.href:null;}catch{return null;}};
+const yearOf=m=>String(m?.year||m?.releaseInfo||'').match(/\b(?:18|19|20)\d{2}\b/)?.[0];
+function titlesFor(meta,config,id){return [...new Set([meta?.name,meta?.originalName,...asArray(config.aliases?.[id])].filter(x=>typeof x==='string'&&norm(x).length>1))].slice(0,4);}
+const sameTitle=(a,titles)=>titles.some(t=>norm(a)===norm(t));
+const videoUrl=u=>/\.(?:mp4|webm|mkv|m4v|mov)(?:$|\?)/i.test(u);
+const text=s=>String(s||'').replace(/<[^>]*>/g,'').slice(0,180);
+async function get(url,fetcher,headers={}){const r=await fetcher(url,{headers:{'User-Agent':'DebridFlow/1.2 (private media addon)',...headers},signal:AbortSignal.timeout(4500),redirect:'error'});if(!r.ok)throw Error('Source HTTP '+r.status);return r.json();}
+function result({source,url,filename,language,quality,size,license,page,hash,credit,audioLanguages,subtitleLanguages}){const d=describe({filename,release:''});const langs=asArray(language).map(norm);const ita=langs.some(l=>['it','ita','italian','italiano'].includes(l));return {source,url,filename,declaredLanguage:language,declaredQuality:quality,audioLanguages,subtitleLanguages,language:ita?'ITA (metadati)':d.language,quality:quality||d.quality,rank:ita?3:d.rank,size:Number(size)||0,license,page,hash,credit,cached:false};}
+export async function archiveSearch({titles,year,fetcher}){
+  if(!titles.length||!year)return [];
+  const q=titles.map(t=>'title:"'+t.replace(/["\\]/g,' ')+'"').join(' OR ');
+  const u=new URL('https://archive.org/advancedsearch.php');u.searchParams.set('q',`mediatype:movies AND (${q}) AND year:${year} AND licenseurl:*`);for(const field of ['identifier','title','year'])u.searchParams.append('fl[]',field);u.searchParams.set('rows','12');u.searchParams.set('output','json');
+  const data=await get(u,fetcher);const docs=asArray(data.response?.docs).filter(d=>sameTitle(d.title,titles)&&String(d.year)===year&&/^[\w.-]{1,150}$/.test(d.identifier||'')).slice(0,6);
+  const records=await Promise.allSettled(docs.map(async d=>{const m=await get(`https://archive.org/metadata/${encodeURIComponent(d.identifier)}`,fetcher);const md=m.metadata||{};const license=asArray(md.licenseurl).map(openLicense).find(Boolean);if(!license||!sameTitle(md.title,titles)||String(md.year||String(md.date||'').slice(0,4))!==year||['true','1'].includes(String(md['access-restricted-item']).toLowerCase())||md['no-download'])return [];
+  return asArray(m.files).filter(f=>!f.private&&/\.(mp4|webm|mkv|m4v)$/i.test(f.name||'')&&!/\b(trailer|sample|preview|excerpt)\b/i.test(norm(f.name))).slice(0,5).map(f=>result({source:'Internet Archive',url:`https://archive.org/download/${encodeURIComponent(d.identifier)}/${f.name.split('/').map(encodeURIComponent).join('/')}`,filename:f.name,language:md.language,quality:f.height?`${f.height}p`:undefined,size:f.size,license,page:`https://archive.org/details/${encodeURIComponent(d.identifier)}`,credit:asArray(md.creator).join(', '),hash:f.md5}));}));return records.flatMap(x=>x.status==='fulfilled'?x.value:[]);
+}
+export async function commonsSearch({titles,year,fetcher}){
+  if(!titles.length||!year)return [];
+  const u=new URL('https://commons.wikimedia.org/w/api.php');for(const [k,v] of Object.entries({action:'query',generator:'search',gsrsearch:titles.map(t=>'"'+t.replace(/["\\]/g,' ')+'"').join(' OR ')+' filetype:video',gsrnamespace:'6',gsrlimit:'15',prop:'imageinfo',iiprop:'url|size|mime|extmetadata|sha1',iiextmetadatafilter:'LicenseUrl|LicenseShortName|Artist|Restrictions|ObjectName',format:'json',formatversion:'2'}))u.searchParams.set(k,v);
+  const data=await get(u,fetcher);return asArray(data.query?.pages).flatMap(p=>{const f=p.imageinfo?.[0],md=f?.extmetadata||{},name=String(p.title||'').replace(/^File:/i,'').replace(/\.[^.]+$/,'');const expected=titles.some(t=>norm(name)===norm(`${t} ${year}`)||norm(name)===norm(`${year} ${t}`));const license=openLicense(md.LicenseUrl?.value);const url=safeUrl(f?.url,'upload.wikimedia.org');if(!expected||!license||!url||!/^video\//.test(f.mime||'')||text(md.Restrictions?.value))return [];return [result({source:'Wikimedia Commons',url,filename:p.title.replace(/^File:/i,''),size:f.size,quality:f.height?`${f.height}p`:undefined,license,page:safeUrl(f.descriptionurl,'commons.wikimedia.org'),credit:text(md.Artist?.value),hash:f.sha1})];});
+}
+export function privateCatalog(config,id){return asArray(config.authorizedStreams?.[id]).flatMap(f=>{const url=safeUrl(f.url);if(!url||!videoUrl(url)||f.authorized!==true||typeof f.filename!=='string')return [];return [result({source:'Catalogo privato',url,filename:f.filename,language:f.language,quality:f.quality,audioLanguages:f.audioLanguages,subtitleLanguages:f.subtitleLanguages,size:f.size,credit:f.credit,license:f.license||'Autorizzazione del titolare'})];});}
+export async function externalSearch(type,id,meta,config={},fetcher=fetch){const p=parseId(type,id);if(!p)return [];const local=privateCatalog(config,id);if(type!=='movie'||!meta)return local;const args={titles:titlesFor(meta,config,p.imdb),year:yearOf(meta),fetcher};const providers=[config.sources?.archive!==false?archiveSearch(args):[],config.sources?.commons!==false?commonsSearch(args):[]];const settled=await Promise.allSettled(providers);return [...local,...settled.flatMap(x=>x.status==='fulfilled'?x.value:[])];}
+export async function localizedMetadata(type,id,meta,token,fetcher=fetch){if(!token)return meta;try{const u=new URL(`https://api.themoviedb.org/3/find/${id}`);u.searchParams.set('external_source','imdb_id');u.searchParams.set('language','it-IT');const d=await get(u,fetcher,{Authorization:`Bearer ${token}`});const f=(type==='movie'?d.movie_results:d.tv_results)?.[0];return f?{...meta,name:f.title||f.name||meta?.name,originalName:f.original_title||f.original_name||meta?.name,originalLanguage:f.original_language||meta?.originalLanguage,genreIds:f.genre_ids||meta?.genreIds,origin_country:f.origin_country||meta?.origin_country,year:meta?.year||String(f.release_date||f.first_air_date||'').slice(0,4)}:meta;}catch{return meta;}}
+export function mergeStreams(personal,external,meta={},config={},id=''){
+  const seen=new Set(),out=[];
+  for(const f of eligibleStreams([...personal,...external],meta,config,id).sort(compareStreams)){
+    const keys=[f.hash&&`hash:${String(f.hash).toLowerCase()}`,f.url&&`url:${f.url}`,f.size&&`file:${norm(f.filename)}:${f.size}`].filter(Boolean);
+    if(keys.some(k=>seen.has(k)))continue;keys.forEach(k=>seen.add(k));out.push(f);
+  }return out.slice(0,60);
+}
