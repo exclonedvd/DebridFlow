@@ -1,0 +1,12 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mergeStreams} from '../src/sources.mjs';
+const f=(filename,opts={})=>({filename,size:1000,...opts});
+const anime={genres:['Animation'],country:'Japan',originalLanguage:'ja'};
+const pick=(files,meta={},config={})=>mergeStreams(files,[],meta,config,'tt1234567:1:2');
+test('risoluzione decrescente, cache a parità di qualità',()=>{const r=pick([f('A.720p.ITA.mkv',{cached:true}),f('A.2160p.ITA.mkv'),f('A.1080p.ITA.WEB-DL.mkv'),f('A.1080p.ITA.BluRay.mkv',{cached:true}),f('A.1440p.ITA.mkv'),f('A.4320p.ITA.mkv')]);assert.deepEqual(r.map(x=>x.quality),['8K','4K','1440p','1080p','1080p','720p']);assert.equal(r[3].cached,true);});
+test('esclude qualità scadente, sconosciuta e versioni CAM anche HD',()=>{assert.deepEqual(pick(['480p','1080p.HDCAM','1080p.TS','2160p.TELECINE','720p.DVDRip','1080i','unknown'].map(q=>f(`A.${q}.ITA.mkv`))),[]);assert.equal(pick([f('A.720p.ITA.ts')]).length,1);assert.equal(pick([f('A.1080p.ITA.mkv',{declaredQuality:'480p'})]).length,0);});
+test('solo audio italiano, multi non garantito e SUB ITA esclusi nei film',()=>{const r=pick(['A.1080p.ENG.mkv','A.1080p.MULTI.mkv','A.1080p.JPN.SUB.ITA.mkv','A.1080p.ITA.SUB.mkv','It.1080p.mkv','A.1080p.ITA.ENG.mkv','A.1080p.ITA.mkv'].map(n=>f(n)));assert.equal(r.length,2);assert.ok(r.every(x=>x.audio.includes('it')));});
+test('anime: fallback originale con SUB ITA solo in assenza di italiano HD',()=>{const sub=f('A.2160p.JPN.SUB.ITA.mkv');const r=pick([sub,f('A.1080p.JPN.mkv'),f('A.1080p.ENG.SUB.ITA.mkv'),f('A.480p.ITA.mkv')],anime);assert.equal(r.length,1);assert.equal(r[0].language,'JPN • SUB ITA');assert.equal(pick([sub,f('A.720p.ITA.mkv')],anime)[0].quality,'720p');assert.equal(pick([sub],{genres:['Animation'],country:'USA'}).length,0);});
+test('metadati espliciti e override anime, nessun fallback senza conferma',()=>{const sub=f('A.mkv',{declaredQuality:'1080p',audioLanguages:['ja'],subtitleLanguages:['it']});assert.equal(pick([sub],{}, {anime:{tt1234567:'ja'}}).length,1);assert.equal(pick([sub],{}).length,0);assert.equal(pick([f('A.1080p.ITA.mkv',{audioLanguages:['en']})]).length,0);});
+test('fallback valutato tra tutte le fonti e deduplicazione globale',()=>{const sub=f('A.2160p.JPN.SUB.ITA.mkv');const ita=f('A.1080p.ITA.mkv',{hash:'abc'});const r=mergeStreams([sub,ita],[{...ita,url:'https://example.org/a.mp4',cached:true}],anime,{},'tt1234567:1:2');assert.equal(r.length,1);assert.equal(r[0].cached,true);});
